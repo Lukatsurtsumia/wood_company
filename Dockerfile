@@ -17,17 +17,40 @@ RUN npm run build
 # This shrinks the copy that goes INTO THE IMAGE. The originals in the repo and
 # on your machine are never modified - re-run a deploy to regenerate.
 FROM alpine:3.20 AS images
-RUN apk add --no-cache imagemagick
+
+# Alpine splits ImageMagick's format support into separate packages. Installing
+# plain "imagemagick" gives you a binary that cannot READ a JPEG, so mogrify
+# silently does nothing useful. imagemagick-jpeg is what makes this step work.
+RUN apk add --no-cache imagemagick imagemagick-jpeg
+
 WORKDIR /src
 COPY public/images ./images
+
 # 1000px long edge is still ~2x the largest on-screen size (gallery cards render
 # ~260px, before/after ~280px), so this is retina-sharp. Filenames are unchanged,
 # so nothing in the app can break. '>' means shrink-only, never upscale.
-RUN before=$(du -sk images | cut -f1); \
+#
+# -auto-orient MUST come before -strip: stripping EXIF also removes the
+# orientation flag, which would silently rotate any photo shot in portrait.
+#
+# The build FAILS if this does not actually shrink the photos. A silent no-op
+# here is worse than a failed deploy - the site just quietly stays slow.
+RUN set -eu; \
+    command -v magick >/dev/null || { echo "FATAL: ImageMagick 'magick' not found"; exit 1; }; \
+    probe=$(find ./images -type f -iname '*.jpg' | head -1); \
+    magick identify "$probe" >/dev/null 2>&1 \
+      || { echo "FATAL: ImageMagick cannot read JPEG - the jpeg delegate is missing"; exit 1; }; \
+    count=$(find ./images -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) | wc -l); \
+    before=$(du -sk images | cut -f1); \
+    echo "optimising ${count} JPEGs (${before} KB)..."; \
     find ./images -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) -print0 \
-      | xargs -0 -r -P 4 -n 8 magick mogrify -strip -interlace Plane -resize '1000x1000>' -quality 80; \
+      | xargs -0 -r -P 4 -n 8 magick mogrify \
+            -auto-orient -strip -interlace Plane \
+            -sampling-factor 4:2:0 -resize '1000x1000>' -quality 80; \
     after=$(du -sk images | cut -f1); \
-    echo "images optimised: ${before}KB -> ${after}KB"
+    echo "images optimised: ${before} KB -> ${after} KB"; \
+    [ "$after" -lt "$before" ] \
+      || { echo "FATAL: optimisation changed nothing (${before} KB -> ${after} KB)"; exit 1; }
 
 # ---- 2. Install PHP dependencies -------------------------------------------
 FROM composer:2 AS vendor
